@@ -1,4 +1,4 @@
-# Publishes free-llm-pool to PyPI with Trusted Publishing (no tokens or passwords stored anywhere).
+# Publishes llm-free-pool to PyPI with Trusted Publishing (no tokens or passwords stored anywhere).
 # Runs only when a version tag like v0.1.0 is pushed. Tests must pass first.
 name: publish
 

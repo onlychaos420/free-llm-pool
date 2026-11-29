@@ -1,4 +1,4 @@
-# free-llm-pool
+# llm-free-pool
 
 **One chat call across several free LLM tiers, built to survive their quirks.**
 
@@ -17,8 +17,10 @@ print(answer.text, answer.provider, answer.model)
 ## Install
 
 ```
-pip install free-llm-pool
+pip install llm-free-pool
 ```
+
+(The import name is `free_llm_pool`; the PyPI name differs because `freellmpool` was already taken.)
 
 Then set the API keys for whichever free tiers you have (any subset works). The keys stay in your own environment;
 the library sends each one only in its own provider's `Authorization` header and never writes it to disk.
