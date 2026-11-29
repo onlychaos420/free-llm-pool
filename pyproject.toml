@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "free-llm-pool"
+version = "0.1.0"
+description = "One chat call across several free LLM tiers, with Retry-After cooldowns, used-up-plan benches and hedging"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = ["httpx>=0.24"]
+
+[tool.setuptools]
+packages = ["free_llm_pool"]

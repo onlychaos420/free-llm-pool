@@ -1,0 +1,35 @@
+# Publishes free-llm-pool to PyPI with Trusted Publishing (no tokens or passwords stored anywhere).
+# Runs only when a version tag like v0.1.0 is pushed. Tests must pass first.
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install httpx
+      - run: python -m unittest discover -s tests -t .
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # lets GitHub prove to PyPI who is publishing (Trusted Publishing)
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade build
+      - run: python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
