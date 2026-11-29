@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from free_llm_pool import AllFailed, Pool, plan_gone, rank_models, retry_after_seconds
+from free_llm_pool import AllFailed, Pool, model_gated, plan_gone, rank_models, retry_after_seconds
 
 
 class Fake:
@@ -190,6 +190,87 @@ class PoolTests(unittest.TestCase):
                 [{"role": "user", "content": "x"}]))
         self.assertEqual(seen["key"], "sk-test-123")
         self.assertNotIn("sk-test-123", self.state.read_text(), "keys never touch the state file")
+
+
+class ReviewFixes(unittest.TestCase):
+    """Pins for the 0.1.1 review findings."""
+
+    def test_retry_after_ms_cap_and_nonfinite(self):
+        self.assertEqual(retry_after_seconds({}, "Please try again in 500ms"), 0.5)
+        self.assertEqual(retry_after_seconds({"Retry-After": "99999999"}), 86400.0)
+        self.assertIsNone(retry_after_seconds({"Retry-After": "inf"}))
+        self.assertIsNone(retry_after_seconds({"Retry-After": "nan"}))
+        self.assertEqual(retry_after_seconds({}, "try again in 1m30.5s"), 90.5)
+
+    def test_one_gated_model_is_not_a_used_up_plan(self):
+        self.assertFalse(plan_gone(403, "The model llama-x requires a subscription to access"))
+        self.assertTrue(model_gated(403, "The model llama-x requires a subscription to access"))
+        self.assertTrue(plan_gone(403, "Insufficient balance to use model llama-x"), "account-wide words still bench")
+        self.assertFalse(model_gated(403, "Insufficient balance to use model llama-x"))
+
+    def test_state_save_merges_other_processes(self):
+        from free_llm_pool.pool import _State
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.json"
+            a, b = _State(path), _State(path)
+            later = time.time() + 600
+            a.cool["p/one"] = later
+            b.cool["p/two"] = later
+            b.bench["q"] = later
+            a.save()
+            b.save()
+            st = json.loads(path.read_text())
+            self.assertEqual(set(st["cool"]), {"p/one", "p/two"})
+            self.assertIn("q", st["bench"])
+
+    def test_ended_streak_is_not_revived_by_the_file(self):
+        from free_llm_pool.pool import _State
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.json"
+            path.write_text(json.dumps({"streak": {"p": 3}}))
+            s = _State(path)
+            s.end_streak("p")
+            s.save()
+            self.assertNotIn("p", json.loads(path.read_text())["streak"])
+
+
+class ReviewFixesLive(PoolTests):
+    def test_gated_model_rests_only_that_model(self):
+        a = self._fake(["gated", "open"], {"gated": {"kind": "status", "status": 403,
+                                                     "body": "The model gated requires a subscription"},
+                                           "open": {"kind": "ok", "text": "fine"}})
+        pool = self._pool({"a": {"base": a.base, "prefer": ["gated", "open"]}})
+        self.assertEqual(run(pool.chat([{"role": "user", "content": "x"}])).text, "fine")
+        st = json.loads(self.state.read_text())
+        self.assertNotIn("a", st.get("bench", {}))
+        self.assertAlmostEqual(st["cool"]["a/gated"] - time.time(), 86400, delta=60)
+
+    def test_unreachable_provider_cools_briefly(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = f"http://127.0.0.1:{s.getsockname()[1]}/v1"
+        s.close()   # nothing listens there now
+        b = self._fake(["m2"], {"m2": {"kind": "ok", "text": "up"}})
+        pool = self._pool({"dead": {"base": dead, "models": ["m1"], "prefer": ["m"]}, "b": {"base": b.base, "prefer": ["m"]}})
+        self.assertEqual(run(pool.chat([{"role": "user", "content": "x"}])).text, "up")
+        left = json.loads(self.state.read_text())["cool"]["dead/m1"] - time.time()
+        self.assertTrue(0 < left <= 301, left)
+
+    def test_max_parallel_limits_hedging_and_losers_are_awaited(self):
+        slow = {"kind": "ok", "text": "late", "delay": 1.5}
+        a = self._fake(["s1", "s2", "s3"], {"s1": slow, "s2": slow, "s3": slow})
+        pool = self._pool({"a": {"base": a.base, "prefer": ["s"]}}, hedge_after=0.2, models_per_provider=3,
+                          max_parallel=2)
+        ans = run(pool.chat([{"role": "user", "content": "x"}]))
+        self.assertEqual(ans.text, "late")
+        time.sleep(0.3)
+        self.assertEqual(len(a.calls), 2, "never more than max_parallel requests at once")
+
+    test_strongest_model_answers = test_rate_limit_uses_retry_after_and_moves_on = None
+    test_used_up_plan_benches_the_provider_and_doubles = test_empty_reply_cools_the_model = None
+    test_too_large_prompt_moves_on_without_punishing = test_a_silent_model_is_hedged = None
+    test_missing_keys_skip_a_provider_and_all_failed_says_why = test_key_goes_only_in_the_header = None
 
 
 if __name__ == "__main__":

@@ -5,9 +5,11 @@ What it does on every request:
 - skips models that are cooling down: a 429 rests for the server's own Retry-After (seconds or HTTP date, or a
   "try again in 7m12s" hint in the body), a 404 for a day, other errors for an hour, an empty reply for 5 minutes;
 - detects "your free plan / trial / credits are used up" (402, or 401/403/429 saying so) and benches the whole
-  provider for 1 day, then 2, 4 ... up to 30 days while it keeps happening; one real answer resets it;
+  provider for 1 day, then 2, 4 ... up to 30 days while it keeps happening; one real answer resets it. A 401/403
+  about one gated model ("the model X requires a subscription") rests only that model for a day;
+- a provider that can't be reached (connection refused, timeout) rests that model for 5 minutes;
 - hedges: if the first model hasn't sent a token after `hedge_after` seconds, the next one starts too and whichever
-  speaks first answers (the other is cancelled);
+  speaks first answers (the other is cancelled); at most `max_parallel` requests are in flight at once;
 - a prompt too large for one model moves on to the next without punishing the model.
 
 Keys come only from the user's own environment variables. It never signs up for anything. Follow each provider's
@@ -18,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import json
+import math
 import os
 import re
 import tempfile
@@ -47,12 +50,19 @@ SKIP_WORDS = ("whisper", "tts", "embed", "guard", "rerank", "vision", "translate
               "transcribe", "speech", "image", "ocr")
 PLAN_GONE_S, PLAN_GONE_MAX_S = 86400.0, 30 * 86400.0
 COOL_404_S, COOL_ERROR_S, COOL_EMPTY_S, COOL_429_DEFAULT_S = 86400.0, 3600.0, 300.0, 60.0
+COOL_TRANSPORT_S = 300.0
+MAX_RETRY_AFTER_S = 86400.0   # a huge or broken Retry-After never rests a model longer than a day
 MODELS_TTL_S = 3600.0
 
 _RETRY_HINT = re.compile(r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:(\d+(?:\.\d+)?)s)?", re.I)
 _PLAN_GONE = re.compile(r"requires?_subscription|subscription|insufficient|not enough balance|\bbalance\b|"
                         r"credits?\b|quota exceeded|exceeded your (?:current )?quota|billing|payment required|"
                         r"trial (?:requests|limit|expired)|free[- ]tier (?:limit|exhausted)", re.I)
+_RETRY_MS = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*ms\b", re.I)
+# account-wide wording: the whole key is out of allowance, even when the message also names a model
+_ACCOUNT_WIDE = re.compile(r"insufficient|not enough balance|\bbalance\b|credits?\b|quota|billing|payment required|"
+                           r"trial (?:requests|limit|expired)|free[- ]tier (?:limit|exhausted)", re.I)
+_MODEL_GATED = re.compile(r"\bmodels?\b", re.I)
 _MONTHLY_CAP = re.compile(r"trial key|per month|/\s*month|monthly (?:limit|quota|cap)", re.I)
 _TOO_LARGE = re.compile(r"too large|context length|maximum context|too many tokens|reduce the length", re.I)
 
@@ -70,18 +80,30 @@ class Answer:
 
 
 def retry_after_seconds(headers: Dict[str, str], body: str = "", now: Optional[float] = None) -> Optional[float]:
-    """Seconds to wait from a Retry-After header (seconds or an HTTP date) or a "try again in 1h2m3s" body hint."""
-    now = time.time() if now is None else now
+    """Seconds to wait from a Retry-After header (seconds or an HTTP date) or a "try again in 1h2m3s" / "500ms" body
+    hint, capped at MAX_RETRY_AFTER_S; non-finite values are ignored."""
+    wait = _retry_after_raw(headers, body, time.time() if now is None else now)
+    if wait is None or not math.isfinite(wait):
+        return None
+    return min(max(0.0, wait), MAX_RETRY_AFTER_S)
+
+
+def _retry_after_raw(headers: Dict[str, str], body: str, now: float) -> Optional[float]:
     raw = next((v for k, v in (headers or {}).items() if k.lower() == "retry-after"), None)
     if raw:
         raw = str(raw).strip()
         try:
-            return max(0.0, float(raw))
+            value = float(raw)
+            if math.isfinite(value):
+                return value
         except ValueError:
             try:
                 return max(0.0, email.utils.parsedate_to_datetime(raw).timestamp() - now)
             except (TypeError, ValueError):
                 pass
+    ms = _RETRY_MS.search(body or "")
+    if ms:
+        return float(ms.group(1)) / 1000.0
     m = _RETRY_HINT.search(body or "")
     if m and any(m.groups()):
         h, mi, s = (float(g) if g else 0.0 for g in m.groups())
@@ -95,8 +117,15 @@ def plan_gone(status: Optional[int], body: str) -> bool:
     if status == 402:
         return True
     if status in (401, 403) and _PLAN_GONE.search(text):
-        return True
+        return not model_gated(status, text)
     return status == 429 and bool(_MONTHLY_CAP.search(text)) and bool(_PLAN_GONE.search(text) or "limit" in text)
+
+
+def model_gated(status: Optional[int], body: str) -> bool:
+    """True when a 401/403 is about one model being off-limits (e.g. "the model X requires a subscription"), not
+    about the account running out: only that model should rest."""
+    text = body or ""
+    return status in (401, 403) and bool(_MODEL_GATED.search(text)) and not _ACCOUNT_WIDE.search(text)
 
 
 def rank_models(ids: Sequence[str], prefer: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -115,24 +144,38 @@ class _State:
         self.path = Path(path) if path else None
         self.cool: Dict[str, float] = {}
         self.bench: Dict[str, float] = {}
-        self.streak: Dict[str, int] = {}
-        self._load()
+        self._ended: set = set()   # providers whose used-up streak a real answer ended in this process
+        self.cool, self.bench, self.streak = self._read()
 
-    def _load(self) -> None:
+    def _read(self) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, int]]:
         if not self.path:
-            return
+            return {}, {}, {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        self.cool = {k: float(v) for k, v in (data.get("cool") or {}).items()}
-        self.bench = {k: float(v) for k, v in (data.get("bench") or {}).items()}
-        self.streak = {k: int(v) for k, v in (data.get("streak") or {}).items()}
+            return ({k: float(v) for k, v in (data.get("cool") or {}).items()},
+                    {k: float(v) for k, v in (data.get("bench") or {}).items()},
+                    {k: int(v) for k, v in (data.get("streak") or {}).items()})
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}, {}, {}
+
+    def end_streak(self, name: str) -> None:
+        self.streak.pop(name, None)
+        self._ended.add(name)
 
     def save(self) -> None:
+        """Merge with what other processes wrote since we loaded (the later cooldown/bench and the longer streak
+        win), then replace the file atomically."""
         if not self.path:
             return
         now = time.time()
+        cool, bench, streak = self._read()
+        for mine, theirs in ((self.cool, cool), (self.bench, bench)):
+            for k, v in theirs.items():
+                if v > mine.get(k, 0):
+                    mine[k] = v
+        for k, v in streak.items():
+            if k not in self._ended and v > self.streak.get(k, 0):
+                self.streak[k] = v
         data = {"cool": {k: v for k, v in self.cool.items() if v > now},
                 "bench": {k: v for k, v in self.bench.items() if v > now}, "streak": self.streak}
         try:
@@ -150,11 +193,13 @@ class Pool:
 
     def __init__(self, providers: Optional[Dict[str, Dict[str, Any]]] = None, state_path: Optional[Path] = None,
                  hedge_after: float = 6.0, max_tries: int = 8, models_per_provider: int = 2,
-                 request_timeout: float = 120.0, client: Optional[httpx.AsyncClient] = None):
+                 request_timeout: float = 120.0, client: Optional[httpx.AsyncClient] = None,
+                 max_parallel: int = 2):
         self.providers = dict(providers if providers is not None else DEFAULT_PROVIDERS)
         self.state = _State(state_path)
         self.hedge_after = hedge_after
         self.max_tries = max_tries
+        self.max_parallel = max(1, max_parallel)   # hedging never has more requests than this in flight
         self.models_per_provider = models_per_provider
         self.request_timeout = request_timeout
         self._client = client
@@ -220,6 +265,15 @@ class Pool:
         payload = {"model": model, "messages": messages, "stream": True, "max_tokens": max_tokens,
                    "temperature": temperature}
         url = cfg.get("chat_url") or f"{cfg['base'].rstrip('/')}/chat/completions"
+        try:
+            return await self._read_stream(http, name, model, url, payload, headers, first_token)
+        except httpx.TransportError as e:   # unreachable or timed out: rest it briefly so it isn't first every call
+            self.state.cool[tag] = time.time() + COOL_TRANSPORT_S
+            raise RuntimeError(f"{tag}: {type(e).__name__}") from None
+
+    async def _read_stream(self, http: httpx.AsyncClient, name: str, model: str, url: str, payload: Dict[str, Any],
+                           headers: Dict[str, str], first_token: asyncio.Event) -> str:
+        tag = f"{name}/{model}"
         parts: List[str] = []
         async with http.stream("POST", url, json=payload, headers=headers, timeout=self.request_timeout) as r:
             if r.status_code != 200:
@@ -245,7 +299,7 @@ class Pool:
         if not text.strip():
             self.state.cool[tag] = time.time() + COOL_EMPTY_S
             raise RuntimeError(f"{tag}: empty reply")
-        self.state.streak.pop(name, None)   # a real answer ends a used-up-plan streak
+        self.state.end_streak(name)   # a real answer ends a used-up-plan streak
         return text
 
     def _punish(self, name: str, model: str, status: int, headers: Dict[str, str], body: str) -> None:
@@ -258,6 +312,9 @@ class Pool:
             return
         if status == 413 or _TOO_LARGE.search(body or ""):
             return   # this prompt is too big for this model; the model itself is fine
+        if model_gated(status, body):
+            self.state.cool[tag] = now + COOL_404_S   # only this model is off-limits on this key
+            return
         if status == 429:
             wait = retry_after_seconds(headers, body)
             self.state.cool[tag] = now + (wait if wait is not None
@@ -274,9 +331,9 @@ class Pool:
         http = self._client or httpx.AsyncClient()
         t0 = time.time()
         self.errors = []
+        running: Dict[asyncio.Task, Tuple[str, str, asyncio.Event]] = {}
         try:
             queue = (await self.candidates(http))[: self.max_tries]
-            running: Dict[asyncio.Task, Tuple[str, str, asyncio.Event]] = {}
 
             def start_next() -> bool:
                 if not queue:
@@ -299,24 +356,29 @@ class Pool:
                 for task in finished:
                     name, model, _ev = running.pop(task)
                     if task.exception() is None:
-                        for other in running:
-                            other.cancel()
                         return Answer(task.result(), name, model, round(time.time() - t0, 2))
                     self.errors.append(str(task.exception())[:200])
                 if finished and not running:
                     start_next()   # a model failed outright: the next one gets its turn
-                elif not done and not any(ev.is_set() for _n, _m, ev in running.values()):
+                elif (not done and len(running) < self.max_parallel
+                      and not any(ev.is_set() for _n, _m, ev in running.values())):
                     start_next()   # silent too long: hedge with the next model as well
             raise AllFailed("no free model answered. Last errors: " + " | ".join(self.errors[-4:])
                             if self.errors else "no usable models (missing keys, or all cooling down)")
         finally:
+            for other in running:   # the losers: cancel and let their streams unwind before the client closes
+                other.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
             self.state.save()
             if own:
                 await http.aclose()
 
 
 def chat(prompt: str, system: str = "", **kwargs: Any) -> Answer:
-    """One-line helper: chat("Explain X") -> Answer, using the default providers and your env keys."""
+    """One-line helper: chat("Explain X") -> Answer, using the default providers and your env keys. It uses
+    asyncio.run, so inside Jupyter or another running event loop use `await Pool().chat(...)` instead."""
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
-    pool_kwargs = {k: kwargs.pop(k) for k in ("providers", "state_path", "hedge_after", "max_tries") if k in kwargs}
+    pool_kwargs = {k: kwargs.pop(k) for k in ("providers", "state_path", "hedge_after", "max_tries",
+                                                      "max_parallel", "models_per_provider", "request_timeout") if k in kwargs}
     return asyncio.run(Pool(**pool_kwargs).chat(messages, **kwargs))

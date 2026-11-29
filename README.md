@@ -41,12 +41,15 @@ the library sends each one only in its own provider's `Authorization` header and
   (seconds or an HTTP date), or for a "try again in 7m12s" hint in the body.
 - **Used-up free plans.** A 402, or a 401/403/429 that says the trial, credits or subscription ran out, benches the
   whole provider for 1 day, then 2, 4 ... up to 30 days while it keeps happening. One real answer resets it.
-- **Empty replies and dead models.** An empty answer rests the model 5 minutes; a 404 rests it a day.
+  A 401/403 about one gated model ("the model X requires a subscription") rests only that model.
+- **Empty replies, dead models, unreachable hosts.** An empty answer or a connection failure/timeout rests the
+  model 5 minutes; a 404 rests it a day. Retry-After is capped at one day.
 - **Too-large prompts.** A "context too long" reply moves to the next model without punishing this one.
 - **Hedging.** If the first model hasn't sent a single token after 6 seconds, the next one starts too, and whichever
-  speaks first answers (the other is cancelled).
+  speaks first answers (the other is cancelled). At most `max_parallel` (default 2) requests are in flight, since
+  each one spends a free-tier request.
 - **Shared state.** Pass `state_path=` to keep cooldowns and benches in a JSON file, so restarts and several
-  processes don't hammer a limited model.
+  processes don't hammer a limited model (each save merges what other processes wrote).
 
 ```python
 import asyncio
@@ -55,6 +58,9 @@ from free_llm_pool import Pool
 pool = Pool(state_path="pool_state.json", hedge_after=6.0)
 answer = asyncio.run(pool.chat([{"role": "user", "content": "Hi"}], max_tokens=200))
 ```
+
+`free_llm_pool.chat()` uses `asyncio.run`, so inside Jupyter or another running event loop use
+`await Pool().chat(...)` instead.
 
 Add your own OpenAI-compatible endpoint by passing `providers=`:
 
