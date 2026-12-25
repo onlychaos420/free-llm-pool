@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
+from .reliability import QuietHistory
+
 # name -> base URL, the environment variable holding the key, model-name words strongest first
 DEFAULT_PROVIDERS: Dict[str, Dict[str, Any]] = {
     "groq": {"base": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY",
@@ -197,6 +199,7 @@ class Pool:
                  max_parallel: int = 2):
         self.providers = dict(providers if providers is not None else DEFAULT_PROVIDERS)
         self.state = _State(state_path)
+        self.history = QuietHistory()
         self.hedge_after = hedge_after
         self.max_tries = max_tries
         self.max_parallel = max(1, max_parallel)   # hedging never has more requests than this in flight
@@ -249,8 +252,11 @@ class Pool:
         for name, ids in zip(names, listed):
             s, w = rank_models(ids, self.providers[name].get("prefer") or [])
             ready = [m for m in s if self.state.cool.get(f"{name}/{m}", 0) <= now]
+            ready.sort(key=lambda m: self.history.deferred(f"{name}/{m}"))
             strong += [(name, m) for m in ready[: self.models_per_provider]]
             weak += [(name, m) for m in w if self.state.cool.get(f"{name}/{m}", 0) <= now][:1]
+        for tier in (strong, weak):
+            tier.sort(key=lambda pair: self.history.deferred("/".join(pair)))
         return strong + weak
 
     # ---- one model -----------------------------------------------------------------------------------------
@@ -268,6 +274,8 @@ class Pool:
         try:
             return await self._read_stream(http, name, model, url, payload, headers, first_token)
         except httpx.TransportError as e:   # unreachable or timed out: rest it briefly so it isn't first every call
+            if isinstance(e, httpx.TimeoutException):
+                self.history.quiet(tag)
             self.state.cool[tag] = time.time() + COOL_TRANSPORT_S
             raise RuntimeError(f"{tag}: {type(e).__name__}") from None
 
@@ -291,14 +299,20 @@ class Pool:
                     choice = (json.loads(data).get("choices") or [{}])[0]
                 except (ValueError, AttributeError, IndexError):
                     continue
-                piece = (choice.get("delta") or {}).get("content") or (choice.get("message") or {}).get("content")
-                if piece:
+                if not isinstance(choice, dict):
+                    continue
+                chunk = choice.get("delta") or choice.get("message")
+                piece = chunk.get("content") if isinstance(chunk, dict) else None
+                if isinstance(piece, str) and piece:
                     parts.append(piece)
-                    first_token.set()
+                    if piece.strip():
+                        first_token.set()
         text = "".join(parts)
         if not text.strip():
+            self.history.quiet(tag)
             self.state.cool[tag] = time.time() + COOL_EMPTY_S
             raise RuntimeError(f"{tag}: empty reply")
+        self.history.success(tag)
         self.state.end_streak(name)   # a real answer ends a used-up-plan streak
         return text
 
@@ -333,12 +347,20 @@ class Pool:
         self.errors = []
         running: Dict[asyncio.Task, Tuple[str, str, asyncio.Event]] = {}
         try:
-            queue = (await self.candidates(http))[: self.max_tries]
+            queue = await self.candidates(http)
+            started = 0
 
             def start_next() -> bool:
-                if not queue:
+                nonlocal started
+                while queue and started < self.max_tries:
+                    name, model = queue.pop(0)
+                    now = time.time()
+                    if (self.state.bench.get(name, 0) <= now
+                            and self.state.cool.get(f"{name}/{model}", 0) <= now):
+                        break
+                else:
                     return False
-                name, model = queue.pop(0)
+                started += 1
                 ev = asyncio.Event()
                 task = asyncio.create_task(self._stream(http, name, model, messages, max_tokens, temperature, ev))
                 running[task] = (name, model, ev)
@@ -348,7 +370,10 @@ class Pool:
             while running:
                 waits = list(running) + [asyncio.create_task(ev.wait()) for _n, _m, ev in running.values()
                                          if not ev.is_set()]   # a set event would finish at once and spin the loop
-                done, _ = await asyncio.wait(waits, timeout=self.hedge_after, return_when=asyncio.FIRST_COMPLETED)
+                can_hedge = (queue and started < self.max_tries and len(running) < self.max_parallel
+                             and not any(ev.is_set() for _, _, ev in running.values()))
+                done, _ = await asyncio.wait(waits, timeout=self.hedge_after if can_hedge else None,
+                                             return_when=asyncio.FIRST_COMPLETED)
                 for w in waits:
                     if w not in running and not w.done():
                         w.cancel()

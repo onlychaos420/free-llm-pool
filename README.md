@@ -44,6 +44,10 @@ the library sends each one only in its own provider's `Authorization` header and
   A 401/403 about one gated model ("the model X requires a subscription") rests only that model.
 - **Empty replies, dead models, unreachable hosts.** An empty answer or a connection failure/timeout rests the
   model 5 minutes; a 404 rests it a day. Retry-After is capped at one day.
+- **Repeated silence.** After two timeouts or empty replies within an hour without a successful answer,
+  a model moves behind its peers in the same tier. A success clears the penalty immediately. Each Pool
+  holds at most two timestamps per model for up to 512 models in memory. Reuse the Pool across calls.
+  Existing cooldowns still apply. Queued requests skip newly exhausted plans without spending a try.
 - **Too-large prompts.** A "context too long" reply moves to the next model without punishing this one.
 - **Hedging.** If the first model hasn't sent a single token after 6 seconds, the next one starts too, and whichever
   speaks first answers (the other is cancelled). At most `max_parallel` (default 2) requests are in flight, since

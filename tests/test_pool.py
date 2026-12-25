@@ -114,6 +114,41 @@ class PoolTests(unittest.TestCase):
     def _pool(self, providers, **kw):
         return Pool(providers=providers, state_path=self.state, **kw)
 
+    def test_repeated_silence_defers_then_success_restores(self):
+        a = self._fake(["m1", "m2"], {"m1": {"kind": "empty"}})
+        pool = Pool({"a": {"base": a.base, "prefer": ["m"]}}, models_per_provider=1)
+        for _ in range(2):
+            with self.assertRaises(AllFailed):
+                run(pool.chat([]))
+            pool.state.cool.clear()
+        self.assertEqual(run(pool.chat([])).model, "m2")
+        a.behaviour.clear()
+        pool.state.cool["a/m2"] = time.time() + 300
+        self.assertEqual(run(pool.chat([])).model, "m1")
+        self.assertFalse(pool.history.deferred("a/m1"))
+
+    def test_timeout_and_empty_expire_and_do_not_cross_providers(self):
+        import httpx
+        pool = self._pool({"a": {"base": "https://example.invalid", "models": ["m"]}})
+        with mock.patch("free_llm_pool.reliability.time.monotonic", return_value=100):
+            with mock.patch.object(pool, "_read_stream", side_effect=httpx.ReadTimeout("timeout")):
+                with self.assertRaises(AllFailed):
+                    run(pool.chat([]))
+            self.assertFalse(pool.history.deferred("a/m"))
+            pool.history.quiet("a/m")
+            self.assertTrue(pool.history.deferred("a/m"))
+            self.assertFalse(pool.history.deferred("b/m"))
+        with mock.patch("free_llm_pool.reliability.time.monotonic", return_value=3700):
+            self.assertFalse(pool.history.deferred("a/m"))
+
+    def test_new_bench_skips_queued_sibling_without_spending_try(self):
+        a = self._fake(["m1", "m2"], {"m1": {"kind": "status", "status": 402}})
+        b = self._fake(["m3"], {})
+        pool = self._pool({"a": {"base": a.base, "prefer": ["m"]},
+                           "b": {"base": b.base, "prefer": ["m"]}}, max_tries=2)
+        self.assertEqual(run(pool.chat([])).provider, "b")
+        self.assertEqual(a.calls, ["m1"])
+
     def test_strongest_model_answers(self):
         a = self._fake(["small-8b", "big-70b"], {"big-70b": {"kind": "ok", "text": "hello"}})
         ans = run(self._pool({"a": {"base": a.base, "prefer": ["70b"]}}).chat([{"role": "user", "content": "x"}]))
